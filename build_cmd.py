@@ -35,17 +35,34 @@ def api_get(url):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def get_repos():
-    repos = []
+def fetch_all(base):
+    items = []
     page = 1
     while True:
-        batch = api_get(f"https://api.github.com/users/{USERNAME}/repos?per_page=100&type=owner&page={page}")
+        batch = api_get(f"{base}&page={page}")
         if not batch:
             break
-        repos.extend(batch)
+        items.extend(batch)
         if len(batch) < 100:
             break
         page += 1
+    return items
+
+
+def get_repos():
+    public_url = f"https://api.github.com/users/{USERNAME}/repos?per_page=100&type=owner"
+    repos = []
+    if TOKEN:
+        try:
+            # مع التوكن: بيرجّع الـ Public والـ Private
+            repos = fetch_all(
+                "https://api.github.com/user/repos?per_page=100&affiliation=owner&visibility=all"
+            )
+        except Exception as e:
+            print(f"[warn] private fetch failed ({e}), falling back to public only")
+            repos = fetch_all(public_url)
+    else:
+        repos = fetch_all(public_url)
     return [r for r in repos if not r.get("fork")]
 
 
@@ -75,13 +92,16 @@ def get_lang_summary(repos):
 
 def render_svg(user, repos, langs):
     followers = user.get("followers", 0)
-    repo_count = len(repos)
+    public_repos = [r for r in repos if not r.get("private")]
+    private_count = len(repos) - len(public_repos)
+    repo_count = len(public_repos)
     stars = sum(r.get("stargazers_count", 0) for r in repos)
     forks = sum(r.get("forks_count", 0) for r in repos)
     synced = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
+    # الجدول يعرض الـ Public بس، عشان أسماء الخاصة ما تظهرش أبداً
     top_repos = sorted(
-        repos,
+        public_repos,
         key=lambda r: (r.get("stargazers_count", 0), r.get("pushed_at", "")),
         reverse=True,
     )[:6]
@@ -96,12 +116,17 @@ def render_svg(user, repos, langs):
         "   [ COD MODDING // GSC // SERVERS ]       ",
     ]
 
+    if private_count > 0:
+        repos_line = f"{repo_count} Public + {private_count} Private Repositories"
+    else:
+        repos_line = f"{repo_count} Public Repositories"
+
     info_rows = [
         ("USER", f"desktop-bo7medx\\{USERNAME}", "#16c60c"),
         ("ROLE", "CoD Modder, Mapper & Server Admin", "#f2f2f2"),
         ("WORK", "CoD Mods, Custom Maps & Game Servers", "#61d6d6"),
         ("STACK", "GSC, Python, Basic C++, CoD Radiant", "#f9f1a5"),
-        ("REPOS", f"{repo_count} Public Repositories", "#f2f2f2"),
+        ("REPOS", repos_line, "#f2f2f2"),
         ("STATS", f"{stars} Stars  |  {forks} Forks  |  {followers} Followers", "#f2f2f2"),
         ("SYNCED", synced, "#767676"),
     ]
