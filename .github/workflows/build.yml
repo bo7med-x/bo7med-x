@@ -23,7 +23,7 @@ jobs:
           python-version: "3.12"
       - run: python build_cmd.py
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.STATS_TOKEN }}
       - run: |
           git config user.name "bo7med-x"
           git config user.email "bo7med-x@users.noreply.github.com"
