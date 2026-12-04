@@ -6,6 +6,15 @@ from xml.sax.saxutils import escape
 
 USERNAME = "bo7med-x"
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
+# ANIMATE=0 gives a static SVG (handy for debugging / screenshots)
+ANIMATE = os.environ.get("ANIMATE", "1") != "0"
+
+FONT = "Consolas, 'Cascadia Mono', 'Lucida Console', 'Courier New', monospace"
+PROMPT = "C:\\Users\\BO7MEDX&gt; "
+PROMPT_LEN = len("C:\\Users\\BO7MEDX> ")
+
+GREEN, CYAN, BLUE = "#16c60c", "#61d6d6", "#3a96dd"
+YELLOW, WHITE, GRAY, RED = "#f9f1a5", "#f2f2f2", "#767676", "#e74856"
 
 LANG_COLORS = {
     "Python": "#3b78ff",
@@ -22,12 +31,15 @@ LANG_COLORS = {
 }
 FALLBACK_COLORS = ["#16c60c", "#61d6d6", "#f9f1a5", "#b4009e", "#e74856", "#3a96dd"]
 
+PALETTE = [
+    "#0c0c0c", "#c50f1f", "#13a10e", "#c19c00", "#0037da", "#881798", "#3a96dd", "#cccccc",
+    "#767676", "#e74856", "#16c60c", "#f9f1a5", "#3b78ff", "#b4009e", "#61d6d6", "#f2f2f2",
+]
 
+
+# ----------------------------------------------------------------- GitHub API
 def api_get(url):
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": USERNAME,
-    }
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": USERNAME}
     if TOKEN:
         headers["Authorization"] = f"Bearer {TOKEN}"
     req = urllib.request.Request(url, headers=headers)
@@ -35,35 +47,20 @@ def api_get(url):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def fetch_all(base):
-    items = []
-    page = 1
+def get_repos():
+    """Public, non-fork repos only."""
+    repos, page = [], 1
     while True:
-        batch = api_get(f"{base}&page={page}")
+        batch = api_get(
+            f"https://api.github.com/users/{USERNAME}/repos?per_page=100&type=owner&page={page}"
+        )
         if not batch:
             break
-        items.extend(batch)
+        repos.extend(batch)
         if len(batch) < 100:
             break
         page += 1
-    return items
-
-
-def get_repos():
-    public_url = f"https://api.github.com/users/{USERNAME}/repos?per_page=100&type=owner"
-    repos = []
-    if TOKEN:
-        try:
-            # مع التوكن: بيرجّع الـ Public والـ Private
-            repos = fetch_all(
-                "https://api.github.com/user/repos?per_page=100&affiliation=owner&visibility=all"
-            )
-        except Exception as e:
-            print(f"[warn] private fetch failed ({e}), falling back to public only")
-            repos = fetch_all(public_url)
-    else:
-        repos = fetch_all(public_url)
-    return [r for r in repos if not r.get("fork")]
+    return [r for r in repos if not r.get("fork") and not r.get("private")]
 
 
 def get_lang_summary(repos):
@@ -75,8 +72,7 @@ def get_lang_summary(repos):
         if not url:
             continue
         try:
-            data = api_get(url)
-            for k, v in data.items():
+            for k, v in api_get(url).items():
                 totals[k] = totals.get(k, 0) + v
         except Exception:
             continue
@@ -90,19 +86,126 @@ def get_lang_summary(repos):
     return result
 
 
-def render_svg(user, repos, langs):
+def get_recent_commits(repos, limit=4):
+    """Latest real commit from the most recently pushed public repos."""
+    found = []
+    cands = sorted(
+        [r for r in repos if r["name"].lower() != USERNAME.lower()],
+        key=lambda r: r.get("pushed_at") or "",
+        reverse=True,
+    )[:8]
+    for r in cands:
+        try:
+            commits = api_get(
+                f"https://api.github.com/repos/{r['full_name']}/commits?per_page=5"
+            )
+        except Exception:
+            continue
+        for c in commits:
+            msg = ((c.get("commit") or {}).get("message") or "").split("\n")[0]
+            if not msg or msg.lower().startswith("update cmd.svg"):
+                continue
+            date = ((c.get("commit") or {}).get("author") or {}).get("date") or ""
+            found.append({"sha": (c.get("sha") or "")[:7], "repo": r["name"], "msg": msg, "date": date})
+            break
+    found.sort(key=lambda x: x["date"], reverse=True)
+    return found[:limit]
+
+
+# ------------------------------------------------------------------- helpers
+def parse_iso(iso):
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def ago(iso):
+    dt = parse_iso(iso or "")
+    if not dt:
+        return "n/a"
+    s = int((datetime.now(timezone.utc) - dt).total_seconds())
+    if s < 3600:
+        return f"{max(s // 60, 1)}m ago"
+    if s < 86400:
+        return f"{s // 3600}h ago"
+    if s < 86400 * 30:
+        return f"{s // 86400}d ago"
+    if s < 86400 * 365:
+        return f"{s // (86400 * 30)}mo ago"
+    return f"{s // (86400 * 365)}y ago"
+
+
+def account_age(iso):
+    dt = parse_iso(iso or "")
+    if not dt:
+        return "n/a"
+    days = (datetime.now(timezone.utc) - dt).days
+    years, rem = divmod(days, 365)
+    months = rem // 30
+    return f"{years}y {months}m" if years else f"{months}m {rem % 30}d"
+
+
+def appear(inner, begin):
+    """Group that becomes visible at `begin` seconds (instantly visible if static)."""
+    if not ANIMATE:
+        return f"<g>{inner}</g>"
+    return (
+        f'<g opacity="0">{inner}'
+        f'<animate attributeName="opacity" from="0" to="1" begin="{begin:.2f}s" dur="0.05s" fill="freeze" />'
+        f"</g>"
+    )
+
+
+def sep(y, begin):
+    return appear(f'<line x1="24" y1="{y}" x2="876" y2="{y}" stroke="#222222" stroke-width="1" />', begin)
+
+
+def typed_prompt(y, cmd, begin, uid):
+    """A prompt line whose command is 'typed' character by character."""
+    attr = f' clip-path="url(#tc{uid})"' if ANIMATE else ""
+    text = (
+        f'<text x="24" y="{y}" fill="{GREEN}" font-family="{FONT}" font-size="14" font-weight="bold"{attr}>'
+        f'{PROMPT}<tspan fill="{WHITE}" font-weight="normal">{escape(cmd)}</tspan></text>'
+    )
+    if not ANIMATE:
+        return f"<g>{text}</g>", begin
+    n, step, cw = len(cmd), 0.04, 8.4
+    start_w = 24 + PROMPT_LEN * cw
+    widths = [start_w + i * cw for i in range(n + 1)] + [900]
+    values = ";".join(f"{w:.1f}" for w in widths)
+    keytimes = ";".join(f"{i / (len(widths) - 1):.4f}" for i in range(len(widths)))
+    clip = (
+        f'<clipPath id="tc{uid}"><rect x="0" y="{y - 18}" width="{start_w:.1f}" height="26">'
+        f'<animate attributeName="width" values="{values}" keyTimes="{keytimes}" calcMode="discrete" '
+        f'begin="{begin:.2f}s" dur="{n * step:.2f}s" fill="freeze" /></rect></clipPath>'
+    )
+    return appear(clip + text, begin), begin + n * step + 0.25
+
+
+def info_row(y, label, val, color, begin):
+    inner = (
+        f'<text y="{y}" font-family="{FONT}" font-size="13">'
+        f'<tspan x="436" fill="{BLUE}" font-weight="bold">{label}</tspan>'
+        f'<tspan x="508" fill="#555555">:</tspan>'
+        f'<tspan x="524" fill="{color}">{escape(val)}</tspan></text>'
+    )
+    return appear(inner, begin)
+
+
+# -------------------------------------------------------------------- render
+def render_svg(user, repos, langs, commits):
     followers = user.get("followers", 0)
-    public_repos = [r for r in repos if not r.get("private")]
-    private_count = len(repos) - len(public_repos)
-    repo_count = len(public_repos)
+    repo_count = user.get("public_repos", len(repos))
     stars = sum(r.get("stargazers_count", 0) for r in repos)
     forks = sum(r.get("forks_count", 0) for r in repos)
     synced = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    uptime = account_age(user.get("created_at"))
 
-    # الجدول يعرض الـ Public بس، عشان أسماء الخاصة ما تظهرش أبداً
+    shown = [r for r in repos if r["name"].lower() != USERNAME.lower()]
     top_repos = sorted(
-        public_repos,
-        key=lambda r: (r.get("stargazers_count", 0), r.get("pushed_at", "")),
+        shown,
+        key=lambda r: (r.get("stargazers_count", 0), r.get("pushed_at") or ""),
         reverse=True,
     )[:6]
 
@@ -116,127 +219,176 @@ def render_svg(user, repos, langs):
         "   [ COD MODDING // GSC // SERVERS ]       ",
     ]
 
-    if private_count > 0:
-        repos_line = f"{repo_count} Public + {private_count} Private Repositories"
-    else:
-        repos_line = f"{repo_count} Public Repositories"
-
     info_rows = [
-        ("USER", f"desktop-bo7medx\\{USERNAME}", "#16c60c"),
-        ("ROLE", "CoD Modder, Mapper & Server Admin", "#f2f2f2"),
-        ("WORK", "CoD Mods, Custom Maps & Game Servers", "#61d6d6"),
-        ("STACK", "GSC, Python, Basic C++, CoD Radiant", "#f9f1a5"),
-        ("REPOS", repos_line, "#f2f2f2"),
-        ("STATS", f"{stars} Stars  |  {forks} Forks  |  {followers} Followers", "#f2f2f2"),
-        ("SYNCED", synced, "#767676"),
+        ("USER", f"desktop-bo7medx\\{USERNAME}", GREEN),
+        ("ROLE", "CoD Modder, Mapper & Server Admin", WHITE),
+        ("WORK", "CoD Mods, Custom Maps & Game Servers", CYAN),
+        ("STACK", "GSC, Python, Basic C++, CoD Radiant", YELLOW),
+        ("REPOS", f"{repo_count} Public Repositories", WHITE),
+        ("STATS", f"{stars} Stars  |  {forks} Forks  |  {followers} Followers", WHITE),
+        ("UPTIME", f"{uptime} on GitHub", WHITE),
+        ("SYNCED", synced, GRAY),
     ]
 
-    font = "Consolas, 'Lucida Console', 'Courier New', monospace"
-    out = []
+    parts = []
+    t = 0.3
 
-    out.append(f'<text x="24" y="62" fill="#767676" font-family="{font}" font-size="13">Microsoft Windows [Version 10.0.19045.5011] - Windows Terminal Runtime</text>')
-    out.append(f'<text x="24" y="88" fill="#16c60c" font-family="{font}" font-size="14" font-weight="bold">C:\\Users\\BO7MEDX&gt; <tspan fill="#f2f2f2" font-weight="normal">winfetch --telemetry</tspan></text>')
+    # ---- header + winfetch
+    parts.append(appear(
+        f'<text x="24" y="62" fill="{GRAY}" font-family="{FONT}" font-size="13">'
+        f"Microsoft Windows [Version 10.0.19045.5011] - Windows Terminal Runtime</text>", t))
+    t += 0.4
+    block, t = typed_prompt(88, "winfetch --telemetry", t, 1)
+    parts.append(block)
 
-    for idx, art in enumerate(ascii_logo):
-        y = 118 + (idx * 19)
-        color = "#61d6d6" if idx < 5 else "#3a96dd"
-        out.append(f'<text x="24" y="{y}" fill="{color}" font-family="{font}" font-size="13" xml:space="preserve">{escape(art)}</text>')
+    logo = "".join(
+        f'<text x="24" y="{118 + i * 19}" fill="{CYAN if i < 5 else BLUE}" font-family="{FONT}" '
+        f'font-size="13" xml:space="preserve">{escape(a)}</text>'
+        for i, a in enumerate(ascii_logo)
+    )
+    parts.append(appear(f'<g filter="url(#glow)">{logo}</g>', t))
+    parts.append(appear('<line x1="418" y1="104" x2="418" y2="278" stroke="#2d2d2d" stroke-width="1" />', t))
+    for i, (label, val, col) in enumerate(info_rows):
+        parts.append(info_row(118 + i * 19, label, val, col, t + 0.12 * i))
 
-    out.append('<line x1="418" y1="104" x2="418" y2="242" stroke="#2d2d2d" stroke-width="1" />')
+    pal_y = 118 + len(info_rows) * 19 - 4
+    squares = "".join(
+        f'<rect x="{436 + i * 16}" y="{pal_y}" width="14" height="10" rx="2" fill="{c}" stroke="#333333" stroke-width="0.6" />'
+        for i, c in enumerate(PALETTE)
+    )
+    parts.append(appear(squares, t + 0.12 * len(info_rows)))
+    t += 0.12 * (len(info_rows) + 1) + 0.5
 
-    for idx, (label, val, val_color) in enumerate(info_rows):
-        y = 118 + (idx * 19)
-        out.append(
-            f'<text x="436" y="{y}" font-family="{font}" font-size="13">'
-            f'<tspan fill="#3a96dd" font-weight="bold">{label:<7}</tspan>'
-            f'<tspan fill="#555555"> : </tspan>'
-            f'<tspan fill="{val_color}">{escape(val)}</tspan>'
-            f'</text>'
-        )
+    # ---- langstat
+    y = 306
+    parts.append(sep(y - 24, t))
+    block, t = typed_prompt(y, "langstat --distribution", t, 2)
+    parts.append(block)
 
-    out.append('<line x1="24" y1="260" x2="876" y2="260" stroke="#222222" stroke-width="1" />')
-    out.append(f'<text x="24" y="284" fill="#16c60c" font-family="{font}" font-size="14" font-weight="bold">C:\\Users\\BO7MEDX&gt; <tspan fill="#f2f2f2" font-weight="normal">langstat --distribution</tspan></text>')
-
-    bar_x = 24
-    bar_y = 298
-    bar_w = 852
-    out.append(f'<rect x="{bar_x}" y="{bar_y}" width="{bar_w}" height="10" rx="3" fill="#1f1f1f" />')
-
+    bar_x, bar_y, bar_w = 24, y + 14, 852
+    parts.append(appear(f'<rect x="{bar_x}" y="{bar_y}" width="{bar_w}" height="10" rx="3" fill="#1f1f1f" />', t))
     if langs:
         total_pct = sum(x[1] for x in langs) or 100
-        curr_x = bar_x
+        segs, cx = [], bar_x
         for idx, (lang, pct, color) in enumerate(langs):
-            seg_w = round((pct / total_pct) * bar_w)
+            w = round((pct / total_pct) * bar_w)
             if idx == len(langs) - 1:
-                seg_w = (bar_x + bar_w) - curr_x
-            if seg_w > 0:
-                out.append(f'<rect x="{curr_x}" y="{bar_y}" width="{seg_w}" height="10" fill="{color}" />')
-                curr_x += seg_w
+                w = (bar_x + bar_w) - cx
+            if w > 0:
+                segs.append(f'<rect x="{cx}" y="{bar_y}" width="{w}" height="10" fill="{color}" />')
+                cx += w
+        if ANIMATE:
+            parts.append(
+                f'<clipPath id="barclip"><rect x="{bar_x}" y="{bar_y - 2}" width="0" height="14">'
+                f'<animate attributeName="width" from="0" to="{bar_w}" begin="{t:.2f}s" dur="0.9s" fill="freeze" />'
+                f"</rect></clipPath>"
+                f'<g clip-path="url(#barclip)">{"".join(segs)}</g>'
+            )
+        else:
+            parts.append("".join(segs))
 
-        legend_y = 328
-        lx = 24
+        legend, lx = [], 24
         for lang, pct, color in langs:
-            out.append(f'<rect x="{lx}" y="{legend_y - 9}" width="9" height="9" rx="2" fill="{color}" />')
-            label_txt = f"{lang} {pct:.1f}%"
-            out.append(f'<text x="{lx + 15}" y="{legend_y}" fill="#cccccc" font-family="{font}" font-size="12">{escape(label_txt)}</text>')
-            lx += max(135, len(label_txt) * 8 + 30)
+            label = f"{lang} {pct:.1f}%"
+            legend.append(f'<rect x="{lx}" y="{bar_y + 20}" width="9" height="9" rx="2" fill="{color}" />')
+            legend.append(
+                f'<text x="{lx + 15}" y="{bar_y + 29}" fill="#cccccc" font-family="{FONT}" font-size="12">{escape(label)}</text>'
+            )
+            lx += max(135, len(label) * 8 + 30)
+        parts.append(appear("".join(legend), t + 0.9))
     else:
-        out.append(f'<text x="24" y="328" fill="#767676" font-family="{font}" font-size="12">No language metrics indexed yet.</text>')
+        parts.append(appear(
+            f'<text x="24" y="{bar_y + 29}" fill="{GRAY}" font-family="{FONT}" font-size="12">No language metrics indexed yet.</text>', t))
+    t += 1.3
 
-    out.append('<line x1="24" y1="346" x2="876" y2="346" stroke="#222222" stroke-width="1" />')
-    out.append(f'<text x="24" y="370" fill="#16c60c" font-family="{font}" font-size="14" font-weight="bold">C:\\Users\\BO7MEDX&gt; <tspan fill="#f2f2f2" font-weight="normal">tasklist /v /fi "STATUS eq active"</tspan></text>')
+    # ---- tasklist
+    y = bar_y + 29 + 42
+    parts.append(sep(y - 24, t))
+    block, t = typed_prompt(y, 'tasklist /v /fi "STATUS eq active"', t, 3)
+    parts.append(block)
 
-    hy = 396
-    out.append(
-        f'<text y="{hy}" fill="#61d6d6" font-family="{font}" font-size="13" font-weight="bold">'
-        f'<tspan x="24">IMAGE NAME</tspan>'
-        f'<tspan x="345">PID</tspan>'
-        f'<tspan x="430">LANGUAGE</tspan>'
-        f'<tspan x="595">STARS</tspan>'
-        f'<tspan x="685">SIZE</tspan>'
-        f'<tspan x="780">UPDATED</tspan>'
-        f'</text>'
+    hy = y + 26
+    header = (
+        f'<text y="{hy}" fill="{CYAN}" font-family="{FONT}" font-size="13" font-weight="bold">'
+        f'<tspan x="24">IMAGE NAME</tspan><tspan x="345">PID</tspan><tspan x="430">LANGUAGE</tspan>'
+        f'<tspan x="595">STARS</tspan><tspan x="685">SIZE</tspan><tspan x="780">UPDATED</tspan></text>'
+        f'<line x1="24" y1="{hy + 8}" x2="876" y2="{hy + 8}" stroke="#333333" stroke-width="1" />'
     )
-    out.append('<line x1="24" y1="404" x2="876" y2="404" stroke="#333333" stroke-width="1" />')
+    parts.append(appear(header, t))
+    t += 0.2
 
-    row_y = 424
+    row_y = hy + 28
     for idx, r in enumerate(top_repos):
         name = f"{r['name']}.exe"[:34]
-        pid = str(1040 + idx * 16)
-        lang = (r.get("language") or "Mixed")[:16]
+        lang = (r.get("language") or "Mixed")[:14]
         lang_col = LANG_COLORS.get(lang, "#cccccc")
-        st = str(r.get("stargazers_count", 0))
-        sz = f"{r.get('size', 0)} KB"
-        upd = (r.get("pushed_at") or "")[:10]
-
-        out.append(
-            f'<text y="{row_y}" font-family="{font}" font-size="13">'
-            f'<tspan x="24" fill="#f2f2f2">{escape(name)}</tspan>'
-            f'<tspan x="345" fill="#767676">{pid}</tspan>'
-            f'<tspan x="430" fill="{lang_col}">{escape(lang)}</tspan>'
-            f'<tspan x="595" fill="#f9f1a5">{st}</tspan>'
-            f'<tspan x="685" fill="#cccccc">{sz}</tspan>'
-            f'<tspan x="780" fill="#888888">{upd}</tspan>'
-            f'</text>'
+        row = (
+            f'<text y="{row_y}" font-family="{FONT}" font-size="13">'
+            f'<tspan x="24" fill="{WHITE}">{escape(name)}</tspan>'
+            f'<tspan x="345" fill="{GRAY}">{1040 + idx * 16}</tspan>'
+            f'<tspan x="446" fill="{lang_col}">{escape(lang)}</tspan>'
+            f'<tspan x="595" fill="{YELLOW}">{r.get("stargazers_count", 0)}</tspan>'
+            f'<tspan x="685" fill="#cccccc">{r.get("size", 0)} KB</tspan>'
+            f'<tspan x="780" fill="#888888">{(r.get("pushed_at") or "")[:10]}</tspan></text>'
         )
+        dot = f'<circle cx="436" cy="{row_y - 4}" r="3.5" fill="{lang_col}" />'
+        parts.append(appear(row + dot, t + 0.15 * idx))
         row_y += 22
+    t += 0.15 * len(top_repos) + 0.4
 
-    footer_y = row_y + 18
-    height = footer_y + 22
+    # ---- git log
+    y = row_y + 14
+    parts.append(sep(y - 24, t))
+    block, t = typed_prompt(y, "git log --oneline -n 4", t, 4)
+    parts.append(block)
 
-    out.append(f'<line x1="24" y1="{footer_y - 20}" x2="876" y2="{footer_y - 20}" stroke="#222222" stroke-width="1" />')
-    out.append(
-        f'<text x="24" y="{footer_y}" fill="#16c60c" font-family="{font}" font-size="14" font-weight="bold">C:\\Users\\BO7MEDX&gt; '
-        f'<tspan fill="#f2f2f2">&#9608;<animate attributeName="opacity" values="1;0;1" dur="1s" repeatCount="indefinite" /></tspan>'
-        f'</text>'
+    log_y = y + 24
+    if commits:
+        for idx, c in enumerate(commits):
+            msg = c["msg"] if len(c["msg"]) <= 46 else c["msg"][:45] + "\u2026"
+            row = (
+                f'<text y="{log_y}" font-family="{FONT}" font-size="13">'
+                f'<tspan x="24" fill="{GREEN}">*</tspan>'
+                f'<tspan x="44" fill="{YELLOW}">{escape(c["sha"])}</tspan>'
+                f'<tspan x="116" fill="{CYAN}">({escape(c["repo"][:20])})</tspan>'
+                f'<tspan x="350" fill="{WHITE}">{escape(msg)}</tspan></text>'
+                f'<text x="876" y="{log_y}" text-anchor="end" fill="{GRAY}" font-family="{FONT}" font-size="12">{ago(c["date"])}</text>'
+            )
+            parts.append(appear(row, t + 0.2 * idx))
+            log_y += 20
+        t += 0.2 * len(commits) + 0.4
+    else:
+        parts.append(appear(
+            f'<text x="24" y="{log_y}" fill="{GRAY}" font-family="{FONT}" font-size="13">fatal: no recent public activity.</text>', t))
+        log_y += 20
+        t += 0.6
+
+    # ---- final prompt with blinking cursor
+    final_y = log_y + 22
+    parts.append(sep(final_y - 24, t))
+    blink = (
+        '<animate attributeName="opacity" values="1;0;1" dur="1s" repeatCount="indefinite" />'
+        if ANIMATE else ""
     )
-    out.append(
-        f'<text x="876" y="{footer_y}" text-anchor="end" fill="#61d6d6" font-family="{font}" font-size="12">'
-        f'[ CLICK ANYWHERE TO LAUNCH INTERACTIVE CMD SESSION ]'
-        f'</text>'
-    )
+    parts.append(appear(
+        f'<text x="24" y="{final_y}" fill="{GREEN}" font-family="{FONT}" font-size="14" font-weight="bold">{PROMPT}'
+        f'<tspan fill="{WHITE}">&#9608;{blink}</tspan></text>'
+        f'<text x="876" y="{final_y}" text-anchor="end" fill="{CYAN}" font-family="{FONT}" font-size="12">'
+        f"[ CLICK ANYWHERE TO LAUNCH INTERACTIVE CMD SESSION ]</text>", t))
+
+    height = final_y + 24
+    body = "".join(parts)
 
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="900" height="{height}" viewBox="0 0 900 {height}">
+  <defs>
+    <filter id="glow" x="-5%" y="-20%" width="110%" height="140%">
+      <feGaussianBlur stdDeviation="1.6" result="b" />
+      <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+    <pattern id="scan" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="1" fill="#ffffff" opacity="0.03" />
+    </pattern>
+  </defs>
   <rect x="0.5" y="0.5" width="899" height="{height - 1}" rx="8" fill="#0c0c0c" stroke="#30363d" />
   <path d="M 1 8 Q 1 1 8 1 L 892 1 Q 899 1 899 8 L 899 36 L 1 36 Z" fill="#181818" />
   <line x1="1" y1="36" x2="899" y2="36" stroke="#2d2d2d" />
@@ -249,7 +401,8 @@ def render_svg(user, repos, langs):
   <text x="802" y="24" fill="#cccccc" font-family="Consolas, monospace" font-size="13">&#9472;</text>
   <text x="838" y="24" fill="#cccccc" font-family="Consolas, monospace" font-size="13">&#9744;</text>
   <text x="872" y="24" fill="#e74856" font-family="Consolas, monospace" font-size="14">&#10005;</text>
-  {"".join(out)}
+  {body}
+  <rect x="1" y="37" width="898" height="{height - 38}" fill="url(#scan)" pointer-events="none" />
 </svg>
 """
     with open("cmd.svg", "w", encoding="utf-8") as f:
@@ -260,7 +413,8 @@ def main():
     user = api_get(f"https://api.github.com/users/{USERNAME}")
     repos = get_repos()
     langs = get_lang_summary(repos)
-    render_svg(user, repos, langs)
+    commits = get_recent_commits(repos)
+    render_svg(user, repos, langs, commits)
 
 
 if __name__ == "__main__":
